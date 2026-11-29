@@ -2,8 +2,10 @@
 // Writes build/things-preview.html: the things section and pages drawn by the
 // real components from the committed goldens, with the page's own styles. No
 // app, no server, no window: the components are compiled and rendered to HTML
-// here, and the file is only written.
+// here, and the file is only written. The tests run `preview()` itself.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { argv } from 'node:process';
+import { pathToFileURL } from 'node:url';
 import { setImmediate as turn } from 'node:timers/promises';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
@@ -23,8 +25,8 @@ async function component(path) {
 
 /** The page's own styles: its colours for light and dark, its type and spacing. */
 const page = compile(read('src/routes/+page.svelte'), { filename: '+page.svelte', generate: 'server', warningFilter: () => false });
-const Things = await component('src/lib/Things.svelte');
-const ThingPage = await component('src/lib/ThingPage.svelte');
+export const Things = await component('src/lib/Things.svelte');
+export const ThingPage = await component('src/lib/ThingPage.svelte');
 
 const FILES_FIND = golden('files-find.json');
 const FILES_PAGES = golden('files-pages.json');
@@ -54,30 +56,32 @@ async function viewAfter(act) {
 }
 
 const escape = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
-const panels = [];
+/** The preview page: the things found for some words, then some pages. */
+export async function preview() {
+	const panels = [];
 
-for (const words of ["a German bank's printed name", 'a word of several kinds', 'find a word of two kinds']) {
-	const view = await viewAfter((things) => things.type(words));
-	panels.push(`<h2>The things found: ${escape(words)}</h2><div class="frame list">${render(Things.draw, { props: { groups: view.groups, line: view.line } }).body}</div>`);
-}
+	for (const words of ["a German bank's printed name", 'a word of several kinds', 'find a word of two kinds']) {
+		const view = await viewAfter((things) => things.type(words));
+		panels.push(`<h2>The things found: ${escape(words)}</h2><div class="frame list">${render(Things.draw, { props: { groups: view.groups, line: view.line } }).body}</div>`);
+	}
 
-const opened = [
-	['a bank', 'org:9e577a3773d0d204', false],
-	['an account', 'identifier:2288ef2e20318bbd', false],
-	["a statement, with its first value's files open", 'statement:abn-amro-statement', true],
-	['a passport holder', 'holder:passport-bad-mrz', false],
-	['an invoice of the bakery', 'invoice:0041', false]
-];
-for (const [what, id, sources] of opened) {
-	const view = await viewAfter(async (things, now) => {
-		things.open(id);
-		await turn();
-		if (sources) now().page.values[0].toggle();
-	});
-	panels.push(`<h2>The page of ${escape(what)}</h2><div class="frame">${render(ThingPage.draw, { props: { page: view.page, depth: 1, back: () => {} } }).body}</div>`);
-}
+	const opened = [
+		['a bank', 'org:9e577a3773d0d204', false],
+		['an account', 'identifier:2288ef2e20318bbd', false],
+		["a statement, with its first value's files open", 'statement:abn-amro-statement', true],
+		['a passport holder', 'holder:passport-bad-mrz', false],
+		['an invoice of the bakery', 'invoice:0041', false]
+	];
+	for (const [what, id, sources] of opened) {
+		const view = await viewAfter(async (things, now) => {
+			things.open(id);
+			await turn();
+			if (sources) now().page.values[0].toggle();
+		});
+		panels.push(`<h2>The page of ${escape(what)}</h2><div class="frame">${render(ThingPage.draw, { props: { page: view.page, depth: 1, back: () => {} } }).body}</div>`);
+	}
 
-const html = `<!doctype html>
+	return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -100,8 +104,11 @@ ${panels.join('\n')}
 </body>
 </html>
 `;
+}
 
-mkdirSync(new URL('build/', root), { recursive: true });
-const out = new URL('build/things-preview.html', root);
-writeFileSync(out, html);
-console.log(`wrote ${out.pathname}`);
+if (argv[1] && import.meta.url === pathToFileURL(argv[1]).href) {
+	mkdirSync(new URL('build/', root), { recursive: true });
+	const out = new URL('build/things-preview.html', root);
+	writeFileSync(out, await preview());
+	console.log(`wrote ${out.pathname}`);
+}

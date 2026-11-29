@@ -4,7 +4,7 @@
 	import { open as pickFolder } from '@tauri-apps/plugin-dialog';
 	import { onMount, tick } from 'svelte';
 	import { BLANK, createSearch } from '../lib/search.js';
-	import { NOTHING, createThings } from '../lib/things.js';
+	import { NOTHING, createThings, nothingFound, pageTakesKey } from '../lib/things.js';
 	import Things from '../lib/Things.svelte';
 	import ThingPage from '../lib/ThingPage.svelte';
 
@@ -80,7 +80,7 @@
 	}
 
 	async function onKey(e) {
-		if (e.key === 'Escape' && found.page) return;
+		if (pageTakesKey(e.key, found.page)) return;
 		if (e.key === 'ArrowDown') {
 			move(selected + 1);
 			e.preventDefault();
@@ -299,7 +299,7 @@
 		</div>
 		{#if found.page}<ThingPage page={found.page} depth={found.depth} back={things.back} />{/if}
 	</div>
-	{#if query && view.rows.length === 0 && view.ms !== null && !view.pending}
+	{#if nothingFound(query, view, found)}
 		<p class="muted center">Nothing found for “{query}”.</p>
 	{/if}
 	<footer class="muted">
