@@ -735,16 +735,16 @@ test('T5: no string under src/ names a type, attribute, role, link, rule, label 
 	assert.ok(['files.name', 'bakery.fullName', 'Passport holder', 'organisations', 'things'].every((n) => names.includes(n)), 'both schemas collected, the collection that is also a format key too');
 	assert.ok(stringsOf('lib/things.js', readFileSync(new URL('lib/things.js', SRC), 'utf8')).includes(WORDS.values), 'the search sees the module\'s own words');
 	const plants = [
-		['lib/things.js', '\nconst planted = "files.tier";', 'files.tier'],
+		['lib/things.js', '\nconst plantedId = "files.tier";', 'files.tier'],
 		['lib/Things.svelte', '\n<p>Passport holder</p>', 'Passport holder'],
 		['lib/ThingPage.svelte', '\n<p>Tax number</p>', 'Tax number'],
 		['lib/Things.svelte', '\n<div class="organisations"></div>', 'organisations'],
 		['lib/Things.svelte', '\n<div class:organisations={true}></div>', 'organisations'],
-		['lib/things.js', '\nconst planted = `bakery.BilledTo:customer`;', 'bakery.BilledTo:customer'],
+		['lib/things.js', '\nconst plantedRole = `bakery.BilledTo:customer`;', 'bakery.BilledTo:customer'],
 		['routes/+page.svelte', '\n<p>Issued by</p>', 'Issued by'],
 		['lib/Things.svelte', '\n<p>things</p>', 'things'],
-		['lib/things.js', "\nconst mine = (group) => group.collection === 'things';", 'things'],
-		['lib/things.js', '\nconst planted = (page) => page.organisations;', 'organisations']
+		['lib/things.js', "\nconst plantedComparison = (group) => group.collection === 'things';", 'things'],
+		['lib/things.js', '\nconst plantedField = (page) => page.organisations;', 'organisations']
 	];
 	for (const [path, plant, name] of plants) {
 		const text = readFileSync(new URL(path, SRC), 'utf8') + plant;
