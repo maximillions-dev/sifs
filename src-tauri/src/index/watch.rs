@@ -111,6 +111,7 @@ pub(crate) fn follow(
     on_change: impl Fn(usize),
 ) {
     while let Ok(first) = rx.recv() {
+        let _batch = applying.batch();
         // Take everything already queued, so a burst is one batch.
         let mut paths: Vec<PathBuf> = Vec::new();
         for event in std::iter::once(first).chain(rx.try_iter()) {

@@ -97,10 +97,10 @@ impl Folders {
         !self.jobs().scanning.is_empty()
     }
 
-    /// Nothing scanning or being removed.
+    /// Nothing scanning, being removed or about to be (see pending).
     pub fn idle(&self) -> bool {
         let jobs = self.jobs();
-        jobs.scanning.is_empty() && jobs.removing.is_empty()
+        jobs.scanning.is_empty() && jobs.removing.is_empty() && jobs.pending == 0
     }
 
     /// Holds the folders not idle until the work its holder is about to

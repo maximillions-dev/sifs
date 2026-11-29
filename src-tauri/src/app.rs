@@ -8,7 +8,7 @@ use crate::index::folders::{Event, Folders};
 use crate::index::ignore::Rules;
 use crate::index::search::{self, Hit};
 use crate::index::stop::Until;
-use crate::index::watch::Watch;
+use crate::index::watch::{Applying, Watch};
 use crate::reader::{self, NoAnswer, Question, Unopened};
 use crate::things::{self, Limits, SystemClock, Things};
 use crate::tools::{self, NotFound, Runner, Tools};
@@ -132,6 +132,8 @@ fn content_failures(state: State<AppState>, limit: Option<usize>) -> Result<Vec<
 #[tauri::command]
 fn add_folder(state: State<AppState>, path: String) -> Result<(), String> {
     let path = std::fs::canonicalize(&path).map_err(err)?.to_str().ok_or("the folder's path is not valid UTF-8")?.to_string();
+    // The index is not idle from before the add until its scan is registered.
+    let pending = state.folders.pending();
     let inside = state.folders.add(&mut state.reader.lock().unwrap(), &path, now()).map_err(err)?;
     let mut watched = Ok(());
     if let Some(watch) = state.watch.lock().unwrap().as_mut() {
@@ -148,6 +150,7 @@ fn add_folder(state: State<AppState>, path: String) -> Result<(), String> {
     // are found, only later changes are missed until SIFS starts again.
     // The window reloads its settings after adding, so it shows only this one.
     state.folders.scan(path.clone());
+    drop(pending);
     watched.map_err(|e| {
         log::warn!("watching {path}: {e:#}");
         format!("{path} was added, but changes in it won't be noticed until SIFS restarts: {e:#}")
@@ -299,15 +302,20 @@ pub fn run() {
             let folders = Folders::new(db_path.clone(), home.clone(), Duration::from_secs(5), move |event| {
                 folder_event(&handle, &woken, event)
             });
+            // The index is not idle until resume has registered its work.
+            let starting = folders.pending();
             // Made after the tools were looked for. It reads the index into
-            // the store only while the reader of files has nothing waiting
-            // and no scan or removal runs.
-            let (runner, scans, queue, told) = (app.handle().clone(), folders.clone(), db_path.clone(), app.handle().clone());
+            // the store only while no scan or removal runs or is pending, the
+            // watcher applies no batch and the reader of files has nothing
+            // waiting.
+            let watching: Arc<OnceLock<Applying>> = Arc::default();
+            let (runner, scans, batch, queue, told) =
+                (app.handle().clone(), folders.clone(), watching.clone(), db_path.clone(), app.handle().clone());
             let things = Things::start(things::Setup {
                 data: data.clone(),
                 tools: app.state::<Result<Tools, NotFound>>().inner().clone(),
                 run: Arc::new(move |program, args, time| runner.state::<Runner>().run(program, args, time)),
-                idle: Arc::new(move || scans.idle() && things::nothing_waiting(&queue)),
+                idle: Arc::new(move || scans.idle() && batch.get().is_none_or(Applying::idle) && things::nothing_waiting(&queue)),
                 clock: Arc::new(SystemClock),
                 quiet: things::QUIET,
                 limits: Limits::default(),
@@ -342,9 +350,13 @@ pub fn run() {
             })
             .map_err(|e| log::warn!("watching for changes: {e:#}"))
             .ok();
+            if let Some(watch) = &watch {
+                let _ = watching.set(watch.applying());
+            }
             // Catch up on what changed while the app was closed, and finish
             // removing folders it was removing when it stopped.
             folders.resume(&mut index)?;
+            drop(starting);
             let contents_reader = Mutex::new(Index::open(&db_path)?);
             let state = AppState {
                 home,
