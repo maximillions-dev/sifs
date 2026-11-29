@@ -8,8 +8,9 @@ use crate::index::folders::{Event, Folders};
 use crate::index::ignore::Rules;
 use crate::index::search::{self, Hit};
 use crate::index::stop::Until;
-use crate::index::watch::Watch;
+use crate::index::watch::{Applying, Watch};
 use crate::reader::{self, NoAnswer, Question, Unopened};
+use crate::things::{self, Limits, SystemClock, Things};
 use crate::tools::{self, NotFound, Runner, Tools};
 use serde::Serialize;
 use std::sync::atomic::AtomicU64;
@@ -131,6 +132,8 @@ fn content_failures(state: State<AppState>, limit: Option<usize>) -> Result<Vec<
 #[tauri::command]
 fn add_folder(state: State<AppState>, path: String) -> Result<(), String> {
     let path = std::fs::canonicalize(&path).map_err(err)?.to_str().ok_or("the folder's path is not valid UTF-8")?.to_string();
+    // The index is not idle from before the add until its scan is registered.
+    let pending = state.folders.pending();
     let inside = state.folders.add(&mut state.reader.lock().unwrap(), &path, now()).map_err(err)?;
     let mut watched = Ok(());
     if let Some(watch) = state.watch.lock().unwrap().as_mut() {
@@ -147,6 +150,7 @@ fn add_folder(state: State<AppState>, path: String) -> Result<(), String> {
     // are found, only later changes are missed until SIFS starts again.
     // The window reloads its settings after adding, so it shows only this one.
     state.folders.scan(path.clone());
+    drop(pending);
     watched.map_err(|e| {
         log::warn!("watching {path}: {e:#}");
         format!("{path} was added, but changes in it won't be noticed until SIFS restarts: {e:#}")
@@ -227,13 +231,28 @@ async fn open_source(app: AppHandle, record: String) -> Result<(), Unopened> {
     open_file(&app, &path).map_err(|said| Unopened::CouldNotOpen { said })
 }
 
+/// The store of things: whether it is being read, and how the last reading
+/// went. The event things-state carries each change.
+#[tauri::command]
+fn things_state(things: State<Things>) -> things::State {
+    things.state()
+}
+
+/// Reads the files into the store as soon as the index is idle, even if
+/// nothing changed.
+#[tauri::command]
+fn read_again(things: State<Things>) {
+    things.read_again();
+}
+
 #[tauri::command]
 fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
     app.opener().reveal_item_in_dir(path).map_err(err)
 }
 
-/// Passes the background scans' and removals' news on to the window, and
-/// wakes the reader of files when a scan ends (it waits for scans).
+/// Passes the background scans' and removals' news on to the window, wakes
+/// the reader of files when a scan ends (it waits for scans), and tells the
+/// store of things that the index changed.
 fn folder_event(app: &AppHandle, reading: &OnceLock<Waker>, event: Event) {
     match event {
         Event::Progress { root, indexed } => {
@@ -252,6 +271,9 @@ fn folder_event(app: &AppHandle, reading: &OnceLock<Waker>, event: Event) {
     }
     if let Some(reading) = reading.get() {
         reading.wake();
+    }
+    if let Some(things) = app.try_state::<Things>() {
+        things.changed();
     }
 }
 
@@ -280,13 +302,36 @@ pub fn run() {
             let folders = Folders::new(db_path.clone(), home.clone(), Duration::from_secs(5), move |event| {
                 folder_event(&handle, &woken, event)
             });
-            let (busy, progress) = (folders.clone(), app.handle().clone());
+            // The index is not idle until resume has registered its work.
+            let starting = folders.pending();
+            // Made after the tools were looked for. It reads the index into
+            // the store only while no scan or removal runs or is pending, the
+            // watcher applies no batch and the reader of files has nothing
+            // waiting.
+            let watching: Arc<OnceLock<Applying>> = Arc::default();
+            let (runner, scans, batch, queue, told) =
+                (app.handle().clone(), folders.clone(), watching.clone(), db_path.clone(), app.handle().clone());
+            let things = Things::start(things::Setup {
+                data: data.clone(),
+                tools: app.state::<Result<Tools, NotFound>>().inner().clone(),
+                run: Arc::new(move |program, args, time| runner.state::<Runner>().run(program, args, time)),
+                idle: Arc::new(move || scans.idle() && batch.get().is_none_or(Applying::idle) && things::nothing_waiting(&queue)),
+                clock: Arc::new(SystemClock),
+                quiet: things::QUIET,
+                limits: Limits::default(),
+                on_change: Arc::new(move |state| {
+                    let _ = told.emit("things-state", state);
+                }),
+            });
+            app.manage(things.clone());
+            let (busy, progress, read) = (folders.clone(), app.handle().clone(), things.clone());
             let worker = Worker::start(
                 db_path.clone(),
                 registry,
                 WorkerOptions {
                     pause: Arc::new(move || busy.is_scanning()),
                     on_progress: Arc::new(move |p: &extract::Progress| {
+                        read.changed();
                         let _ = progress.emit("extract-progress", p);
                     }),
                     ..WorkerOptions::default()
@@ -300,13 +345,18 @@ pub fn run() {
                 if applied > 0 {
                     let _ = handle.emit("index-changed", applied);
                     reading.wake();
+                    things.changed();
                 }
             })
             .map_err(|e| log::warn!("watching for changes: {e:#}"))
             .ok();
+            if let Some(watch) = &watch {
+                let _ = watching.set(watch.applying());
+            }
             // Catch up on what changed while the app was closed, and finish
             // removing folders it was removing when it stopped.
             folders.resume(&mut index)?;
+            drop(starting);
             let contents_reader = Mutex::new(Index::open(&db_path)?);
             let state = AppState {
                 home,
@@ -360,7 +410,9 @@ pub fn run() {
             reader_kinds,
             reader_find,
             reader_page,
-            open_source
+            open_source,
+            things_state,
+            read_again
         ])
         .build(tauri::generate_context!())
         .expect("error while building SIFS");
@@ -383,6 +435,9 @@ pub fn run() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             app.state::<Runner>().stop();
+            if let Some(things) = app.try_state::<Things>() {
+                things.stop();
+            }
         }
     });
 }

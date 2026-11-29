@@ -62,6 +62,19 @@ struct Jobs {
     /// Folders being removed, and whether to go over them once more when
     /// done (asked again meanwhile).
     removing: HashMap<String, bool>,
+    /// Work about to be registered, one for each Pending alive.
+    pending: usize,
+}
+
+/// Work about to be registered: a folder added and not yet scanned, or the
+/// scans and removals startup resumes. The folders are not idle while it
+/// lives; dropped (however its holder ends, a panic included) they can be.
+pub struct Pending(Folders);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.jobs().pending -= 1;
+    }
 }
 
 impl Folders {
@@ -84,10 +97,17 @@ impl Folders {
         !self.jobs().scanning.is_empty()
     }
 
-    /// Nothing scanning or being removed.
+    /// Nothing scanning, being removed or about to be (see pending).
     pub fn idle(&self) -> bool {
         let jobs = self.jobs();
-        jobs.scanning.is_empty() && jobs.removing.is_empty()
+        jobs.scanning.is_empty() && jobs.removing.is_empty() && jobs.pending == 0
+    }
+
+    /// Holds the folders not idle until the work its holder is about to
+    /// register is registered (a scan, say) and it is dropped.
+    pub fn pending(&self) -> Pending {
+        self.jobs().pending += 1;
+        Pending(self.clone())
     }
 
     /// At startup: catches up on what changed while SIFS was closed, and
