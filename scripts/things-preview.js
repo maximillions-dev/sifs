@@ -60,7 +60,7 @@ const escape = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', 
 export async function preview() {
 	const panels = [];
 
-	for (const words of ["a German bank's printed name", 'a word of several kinds', 'find a word of two kinds']) {
+	for (const words of ["a German bank's printed name", 'a word of several kinds', 'a full IBAN', 'find a word of two kinds', 'find a tax number']) {
 		const view = await viewAfter((things) => things.type(words));
 		panels.push(`<h2>The things found: ${escape(words)}</h2><div class="frame list">${render(Things.draw, { props: { groups: view.groups, line: view.line } }).body}</div>`);
 	}
@@ -69,6 +69,7 @@ export async function preview() {
 		['a bank', 'org:9e577a3773d0d204', false],
 		['an account', 'identifier:2288ef2e20318bbd', false],
 		["a statement, with its first value's files open", 'statement:abn-amro-statement', true],
+		['a passport', 'passport:passport-bad-mrz', false],
 		['a passport holder', 'holder:passport-bad-mrz', false],
 		['an invoice of the bakery', 'invoice:0041', false]
 	];

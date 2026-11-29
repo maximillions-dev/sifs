@@ -8,7 +8,7 @@
 {#if line}
 	<p class="line">{line}</p>
 {:else if groups.length}
-	<section class="things">
+	<section class="section">
 		{#each groups as group, i}
 			{#if i === 0 || groups[i - 1].collection !== group.collection}
 				<h3>{group.collection}</h3>
@@ -37,7 +37,7 @@
 		font-size: 12px;
 		color: var(--muted);
 	}
-	.things {
+	.section {
 		margin: 0 8px 6px;
 		padding-bottom: 6px;
 		border-bottom: 1px solid var(--line);

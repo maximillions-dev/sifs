@@ -58,7 +58,7 @@ const SILENT = new Set(['no_tools', 'nothing_read_yet', 'quitting']);
 export const NOTHING = { groups: [], line: '', page: null, depth: 0 };
 
 /** Keys the search box leaves to an open page, so the file rows under it neither move nor open. */
-const PAGE_KEYS = new Set(['Escape']);
+const PAGE_KEYS = new Set(['ArrowUp', 'ArrowDown', 'Enter', 'Escape']);
 /** @param {string} key @param {Page | null} page */
 export const pageTakesKey = (key, page) => !!page && PAGE_KEYS.has(key);
 
@@ -66,7 +66,8 @@ export const pageTakesKey = (key, page) => !!page && PAGE_KEYS.has(key);
  * Whether the screen says nothing was found for the words in the box.
  * @param {string} query @param {import('./search.js').View} files @param {View} found
  */
-export const nothingFound = (query, files, found) => !!query && files.rows.length === 0 && files.ms !== null && !files.pending;
+export const nothingFound = (query, files, found) =>
+	!!query && files.rows.length === 0 && files.ms !== null && !files.pending && !found.groups.length && !found.line;
 
 /** @param {{ title: string, subtitle?: string }} thing */
 const subtitleOf = (thing) => (thing.subtitle && thing.subtitle !== thing.title ? thing.subtitle : '');
