@@ -1,11 +1,14 @@
 use super::*;
 use crate::data::{data_dir, Build};
 use crate::index::db::Index;
+use crate::index::folders::{Event as FolderEvent, Folders};
+use crate::index::ignore::Rules;
+use crate::index::watch::{follow, Applying};
 use crate::tools::{Piece, Runner};
 use rusqlite::params;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Barrier, Condvar, Mutex};
 use std::thread;
@@ -599,6 +602,161 @@ fn r2_an_index_emptied_while_idle_empties_the_store_and_not_while_busy() {
         matches!(state, State::Read { documents: 0, .. }),
         "{state:?}"
     );
+}
+
+/// A machine with the app's idle: the real folders, the watcher's mark and
+/// the reader of files' queue.
+fn with_the_apps_idle(s: &Scratch, folders: &Folders, applying: &Applying) -> Things {
+    let (scans, batch, queue) = (folders.clone(), applying.clone(), s.data.index());
+    Things::new(Setup {
+        idle: Arc::new(move || scans.idle() && batch.idle() && nothing_waiting(&queue)),
+        ..s.setup()
+    })
+}
+
+/// A made-up folder holding one made-up document, not indexed yet.
+fn made_up_folder(s: &Scratch) -> String {
+    let root = s.dir.path().join("added folder");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("made up.txt"), "a made-up document").unwrap();
+    fs::canonicalize(&root).unwrap().to_str().unwrap().to_string()
+}
+
+/// Real folders whose scans hold at their first progress until released,
+/// and tell when they end.
+fn held_folders(s: &Scratch) -> (Folders, mpsc::Receiver<()>, mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (holding, held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let (ended, scanned) = mpsc::channel();
+    let (gate, first) = (Mutex::new(gate), AtomicBool::new(true));
+    let folders = Folders::new(s.data.index(), s.dir.path().display().to_string(), Duration::from_millis(1), move |event| match event {
+        FolderEvent::Progress { .. } if first.swap(false, Ordering::SeqCst) => {
+            holding.send(()).unwrap();
+            gate.lock().unwrap().recv().unwrap();
+        }
+        FolderEvent::Scanned(_) | FolderEvent::ScanFailed { .. } => ended.send(()).unwrap(),
+        _ => {}
+    });
+    (folders, held, release, scanned)
+}
+
+#[test]
+fn r2_a_reading_due_in_the_middle_of_a_watcher_batch_waits_for_it() {
+    // A rename: the watcher deletes the old row, then writes the new one.
+    let s = Scratch::new();
+    s.add(&paths(0, 2));
+    let folders = Folders::new(s.data.index(), s.dir.path().display().to_string(), Duration::from_millis(1), |_| {});
+    let applying = Applying::default();
+    let t = with_the_apps_idle(&s, &folders, &applying);
+    assert!(is_read(&s.read_once(&t)));
+    let (old, new) = (paths(0, 1).remove(0), paths(2, 1).remove(0));
+    let (events, rx) = mpsc::channel();
+    let (reached, at) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    let follower = {
+        let (applying, told) = (applying.clone(), t.clone());
+        thread::spawn(move || {
+            let roots = Mutex::new(vec!["/r".to_string()]);
+            let rules = Mutex::new(Rules::new(&Rules::default_patterns(), "/r").unwrap());
+            let refresh = |path: &Path, _: &[String], _: &Rules| {
+                reached.send(path.to_path_buf()).unwrap();
+                gate.recv().unwrap();
+                Ok(())
+            };
+            follow(&rx, &applying, &roots, &rules, refresh, |_| told.changed());
+        })
+    };
+    let batch = notify::Event::new(notify::EventKind::Any).add_path(PathBuf::from(&new)).add_path(PathBuf::from(&old));
+    events.send(Ok(batch)).unwrap();
+    assert_eq!(at.recv().unwrap(), PathBuf::from(&old));
+    s.remove(&old);
+    go.send(()).unwrap();
+    assert_eq!(at.recv().unwrap(), PathBuf::from(&new));
+    t.changed();
+    s.pass(&t, QUIET);
+    assert_eq!(s.runs(Piece::Load), 1, "nothing read from the half-renamed index");
+    s.add_one(&new);
+    go.send(()).unwrap();
+    drop(events);
+    join(follower);
+    s.pass(&t, QUIET);
+    assert_eq!(s.runs(Piece::Load), 2, "one reading after the batch");
+    assert_eq!(s.exported(2).len(), 2, "with both documents");
+}
+
+#[test]
+fn r2_a_folder_added_and_not_yet_scanned_reads_nothing() {
+    let s = Scratch::new();
+    let root = made_up_folder(&s);
+    let (folders, held, release, scanned) = held_folders(&s);
+    let t = with_the_apps_idle(&s, &folders, &Applying::default());
+    let mut index = Index::open(&s.data.index()).unwrap();
+    // As add_folder does: held from before the add until its scan is registered.
+    let pending = folders.pending();
+    assert!(folders.add(&mut index, &root, 0).unwrap().is_empty());
+    t.changed();
+    s.pass(&t, QUIET);
+    assert_eq!(s.runs(Piece::Load), 0, "nothing read from the folder's empty listing");
+    assert!(!folders.idle(), "added, its scan not registered yet");
+    folders.scan(root.clone());
+    drop(pending);
+    held.recv_timeout(BOUND).unwrap();
+    assert!(!folders.idle(), "its scan running");
+    release.send(()).unwrap();
+    scanned.recv_timeout(BOUND).unwrap();
+    assert!(folders.idle(), "idle again once its scan ended");
+}
+
+#[test]
+fn r2_nothing_is_read_before_startup_has_registered_its_work() {
+    let s = Scratch::new();
+    let root = made_up_folder(&s);
+    let mut index = Index::open(&s.data.index()).unwrap();
+    index.add_folder(&root, 0).unwrap();
+    let (folders, held, release, scanned) = held_folders(&s);
+    // As the app starts: held from before the machine is made until resume
+    // has registered the scans and removals it resumes.
+    let starting = folders.pending();
+    let t = with_the_apps_idle(&s, &folders, &Applying::default());
+    t.changed();
+    s.pass(&t, QUIET);
+    assert_eq!(s.runs(Piece::Load), 0, "nothing read before resume");
+    folders.resume(&mut index).unwrap();
+    drop(starting);
+    held.recv_timeout(BOUND).unwrap();
+    assert!(!folders.idle(), "the resumed scan running");
+    release.send(()).unwrap();
+    scanned.recv_timeout(BOUND).unwrap();
+    assert!(folders.idle(), "idle again once the resumed scan ended");
+}
+
+/// However the holder of pending work ends (an add that failed, a resume
+/// that failed, a panic), the folders are idle again once it is gone.
+#[test]
+fn r2_pending_work_never_leaves_the_folders_busy() {
+    let s = Scratch::new();
+    let root = made_up_folder(&s);
+    let folders = Folders::new(s.data.index(), s.dir.path().display().to_string(), Duration::from_millis(1), |_| {});
+    let mut index = Index::open(&s.data.index()).unwrap();
+    index.add_folder(&root, 0).unwrap();
+    let pending = folders.pending();
+    assert!(folders.add(&mut index, &root, 0).is_err(), "already searched");
+    assert!(!folders.idle(), "held");
+    drop(pending);
+    assert!(folders.idle(), "an add that failed");
+    let held_by = folders.clone();
+    assert!(thread::spawn(move || {
+        let _pending = held_by.pending();
+        panic!("a made-up panic while adding");
+    })
+    .join()
+    .is_err());
+    assert!(folders.idle(), "a holder that panicked");
+    s.conn().execute("DROP TABLE folders", []).unwrap();
+    let starting = folders.pending();
+    assert!(folders.resume(&mut index).is_err(), "resume fails");
+    drop(starting);
+    assert!(folders.idle(), "a resume that failed");
 }
 
 // --- R3: one at a time, and only when something changed ---
@@ -1291,9 +1449,10 @@ fn source_guard_the_app_feeds_the_machine_and_registers_its_two_commands() {
         "the tools run through the app's runner"
     );
     assert_eq!(
-        app.matches("idle: Arc::new(move || scans.idle() && things::nothing_waiting(&queue)),")
+        app.matches("idle: Arc::new(move || scans.idle() && batch.get().is_none_or(Applying::idle) && things::nothing_waiting(&queue)),")
             .count(),
-        1
+        1,
+        "idle: no scan or removal registered or pending, no watcher batch, nothing waiting to be read"
     );
     assert_eq!(
         app.matches("let _ = told.emit(\"things-state\", state);")
@@ -1309,6 +1468,25 @@ fn source_guard_the_app_feeds_the_machine_and_registers_its_two_commands() {
     assert!(
         at("Things::start(") < at("Worker::start("),
         "made before the reader of files reports"
+    );
+    let within = |part: &str, text: &str| {
+        part.find(text)
+            .unwrap_or_else(|| panic!("{text} in {part}"))
+    };
+    let startup = &app[at("let starting = folders.pending();")..at("app.manage(state);")];
+    assert!(
+        within(startup, "Things::start(") < within(startup, "folders.resume(&mut index)?;\n            drop(starting);"),
+        "held from before the machine is made until resume has registered its work"
+    );
+    assert!(
+        startup.contains("let _ = watching.set(watch.applying());"),
+        "the watcher's mark is the one idle reads"
+    );
+    let adding = &app[at("fn add_folder(")..at("fn remove_folder(")];
+    assert!(
+        within(adding, "let pending = state.folders.pending();") < within(adding, "state.folders.add(")
+            && within(adding, "state.folders.add(") < within(adding, "state.folders.scan(path.clone());\n    drop(pending);"),
+        "an added folder held from before the add until its scan is registered"
     );
     let progress = &app[at("on_progress: Arc::new(")..at("..WorkerOptions::default()")];
     assert!(

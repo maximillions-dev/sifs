@@ -2,10 +2,10 @@ use super::crawl::{refresh, scan};
 use super::db::Index;
 use super::ignore::Rules;
 use super::search::search;
-use super::watch::Watch;
+use super::watch::{follow, Applying, Watch};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now() -> i64 {
@@ -315,6 +315,55 @@ fn the_watcher_keeps_the_index_current() {
     });
     fs::remove_file(at("Documents/renamed.txt")).unwrap();
     eventually("a deleted file", || reader.get(&at("Documents/renamed.txt")).unwrap().is_none());
+}
+
+/// The watcher's batch, without the file system's watcher: from taking it
+/// until it has told on_change it is not idle, and it is idle again once it
+/// ends, whether its last path was applied, failed or panicked.
+#[test]
+fn a_watcher_batch_is_not_idle_until_it_has_ended() {
+    for ending in ["applied", "failed", "panicked"] {
+        let applying = Applying::default();
+        let (events, rx) = mpsc::channel();
+        let (reached, at) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        let (told, heard) = mpsc::channel();
+        let follower = {
+            let applying = applying.clone();
+            std::thread::spawn(move || {
+                let roots = Mutex::new(vec!["/made/up".to_string()]);
+                let rules = Mutex::new(Rules::new(&Rules::default_patterns(), "/made/up").unwrap());
+                let refresh = |path: &Path, _: &[String], _: &Rules| {
+                    if path.ends_with("second.txt") {
+                        reached.send(()).unwrap();
+                        gate.recv().unwrap();
+                        match ending {
+                            "failed" => anyhow::bail!("a made-up failure"),
+                            "panicked" => panic!("a made-up panic"),
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                };
+                follow(&rx, &applying, &roots, &rules, refresh, |applied| told.send((applied, applying.idle())).unwrap());
+            })
+        };
+        assert!(applying.idle(), "{ending}: idle before any batch");
+        let batch = notify::Event::new(notify::EventKind::Any).add_path("/made/up/first.txt".into()).add_path("/made/up/second.txt".into());
+        events.send(Ok(batch)).unwrap();
+        at.recv().unwrap();
+        assert!(!applying.idle(), "{ending}: not idle in the middle of a batch");
+        go.send(()).unwrap();
+        drop(events);
+        assert_eq!(follower.join().is_err(), ending == "panicked", "{ending}: how the watcher's thread ended");
+        assert!(applying.idle(), "{ending}: idle again once the batch ended");
+        let expected = match ending {
+            "applied" => Some((2, false)),
+            "failed" => Some((1, false)),
+            _ => None,
+        };
+        assert_eq!(heard.try_recv().ok(), expected, "{ending}: told, and still not idle while telling");
+    }
 }
 
 /// Several folders scanned at once, the watcher's writes, settings changes
