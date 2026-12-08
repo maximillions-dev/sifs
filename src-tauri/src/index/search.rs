@@ -326,7 +326,7 @@ fn rank(file: Fields, terms: &[String], whole: &str, prior: f64, now: i64) -> f6
         Some(i) if i > 0 && !file.is_dir => &name[..i],
         _ => name.as_str(),
     };
-    let mut score = if stem == whole || name == whole {
+    let mut score = if same_lowercase_name(stem, whole) || same_lowercase_name(&name, whole) {
         100.0
     } else if name.starts_with(whole) {
         70.0
@@ -340,6 +340,15 @@ fn rank(file: Fields, terms: &[String], whole: &str, prior: f64, now: i64) -> f6
     score -= (name.chars().count() as f64) * 0.05;
     score -= (file.path.matches('/').count() as f64) * 0.3;
     score
+}
+
+// Lowercasing a query and a full filename can choose different forms of Greek sigma.
+fn same_lowercase_name(a: &str, b: &str) -> bool {
+    let sigma = |c| if c == 'ς' { 'σ' } else { c };
+    a == b
+        || (a.len() == b.len()
+            && (a.contains('ς') || b.contains('ς'))
+            && a.chars().map(sigma).eq(b.chars().map(sigma)))
 }
 
 /// Source code and configuration: ranked below documents, and read last.

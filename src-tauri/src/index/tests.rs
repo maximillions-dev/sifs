@@ -426,3 +426,31 @@ fn concurrent_writers_never_see_a_locked_database() {
     assert!(stats.errors.is_empty(), "{:#?}", stats.errors);
     assert_eq!(crate::extract::store::progress(&index).unwrap().read, 4 * 40 * 60);
 }
+
+#[test]
+fn greek_final_sigma_keeps_exact_name_rank() {
+    let (dir, home, rules) = fixture();
+    let root = Path::new(&home).join("Documents");
+    for name in ["ΚΟΣΜΟΣ.txt", "ΚΟΣΜΟΣ notes.txt", "ΚΌΣΜΟΣ.txt", "ΚΌΣΜΟΣ notes.txt", "HELLO.txt", "HELLO notes.txt"] {
+        touch(&root.join(name));
+    }
+    let mut index = open(&dir);
+    scan(&mut index, &home, &rules, |_| {}).unwrap();
+
+    let now = now();
+    for (query, exact, longer, other) in [
+        ("ΚΟΣΜΟΣ", "ΚΟΣΜΟΣ.txt", "ΚΟΣΜΟΣ notes.txt", "ΚΌΣΜΟΣ.txt"),
+        ("κοσμος", "ΚΟΣΜΟΣ.txt", "ΚΟΣΜΟΣ notes.txt", "ΚΌΣΜΟΣ.txt"),
+        ("ΚΌΣΜΟΣ", "ΚΌΣΜΟΣ.txt", "ΚΌΣΜΟΣ notes.txt", "ΚΟΣΜΟΣ.txt"),
+        ("κόσμος", "ΚΌΣΜΟΣ.txt", "ΚΌΣΜΟΣ notes.txt", "ΚΟΣΜΟΣ.txt"),
+    ] {
+        let hits = search(&index, query, 50, now).unwrap();
+        let exact_hit = hits.iter().find(|h| h.file.name == exact).unwrap_or_else(|| panic!("{query} missing {exact}: {hits:?}"));
+        let longer_hit = hits.iter().find(|h| h.file.name == longer).unwrap_or_else(|| panic!("{query} missing {longer}: {hits:?}"));
+        assert!(!exact_hit.fuzzy && !longer_hit.fuzzy, "{query}: {hits:?}");
+        assert_eq!(hits[0].file.name, exact, "{query}: {hits:?}");
+        assert!(exact_hit.score - longer_hit.score > 25.0, "{query}: {hits:?}");
+        assert!(!hits.iter().any(|h| h.file.name == other && !h.fuzzy), "{query} lost accent distinction: {hits:?}");
+    }
+    assert_eq!(names(&index, "hello"), vec!["HELLO.txt", "HELLO notes.txt"]);
+}
